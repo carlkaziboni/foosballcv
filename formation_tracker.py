@@ -177,18 +177,22 @@ def build_figure_list(
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Rod assignment  (x-clustering → formation mapping)
+# Rod assignment  (y-clustering → formation mapping)
+#
+# Rods run HORIZONTALLY across the frame (goals at top / bottom).
+# Different rods sit at different Y positions; figures on the same rod
+# share a similar Y and vary in X.
 # ──────────────────────────────────────────────────────────────────────────────
 
 def assign_figures_to_rods(
     figures: list[FigureInfo],
-    frame_width: int,
+    frame_height: int,
 ) -> list[RodInfo]:
     """
-    1. Sort figures by x-coordinate.
+    1. Sort figures by y-coordinate (top → bottom = rod 0 → rod 7).
     2. Split into clusters using adaptive gap detection.
     3. Map each cluster to the nearest unoccupied formation rod based on
-       its relative x-position within the detected figure span.
+       its relative y-position within the detected figure span.
 
     Returns exactly NUM_RODS RodInfo objects in formation order.
     Empty rods (no figures detected) keep their formation metadata.
@@ -206,18 +210,18 @@ def assign_figures_to_rods(
     if not figures:
         return rods
 
-    # ── Step 1: sort by x ────────────────────────────────────────────────────
-    sorted_figs = sorted(figures, key=lambda f: f.cx)
+    # ── Step 1: sort by y ────────────────────────────────────────────────────
+    sorted_figs = sorted(figures, key=lambda f: f.cy)
 
     # ── Step 2: gap-based clustering ─────────────────────────────────────────
-    x_range = sorted_figs[-1].cx - sorted_figs[0].cx
-    # Aim for ~NUM_RODS clusters; require gap ≥ 3 % of frame width minimum
-    gap_threshold = max(frame_width * 0.03, x_range / (NUM_RODS * 1.5))
+    y_range = sorted_figs[-1].cy - sorted_figs[0].cy
+    # Aim for ~NUM_RODS clusters; require gap ≥ 3 % of frame height minimum
+    gap_threshold = max(frame_height * 0.03, y_range / (NUM_RODS * 1.5))
 
     clusters: list[list[FigureInfo]] = []
     cur: list[FigureInfo] = [sorted_figs[0]]
     for fig in sorted_figs[1:]:
-        if fig.cx - cur[-1].cx > gap_threshold:
+        if fig.cy - cur[-1].cy > gap_threshold:
             clusters.append(cur)
             cur = [fig]
         else:
@@ -226,21 +230,19 @@ def assign_figures_to_rods(
 
     # ── Step 3: map clusters → formation rods ────────────────────────────────
     if len(clusters) == 1:
-        # Only one cluster – put it at the rod whose x is closest
-        cx = float(np.mean([f.cx for f in clusters[0]]))
-        rel = cx / max(frame_width, 1)
+        cy = float(np.mean([f.cy for f in clusters[0]]))
+        rel = cy / max(frame_height, 1)
         rod_idx = max(0, min(NUM_RODS - 1, round(rel * (NUM_RODS - 1))))
         rods[rod_idx].figures = clusters[0]
         return rods
 
-    cluster_xs = [float(np.mean([f.cx for f in c])) for c in clusters]
-    x_min, x_max = cluster_xs[0], cluster_xs[-1]
-    x_span = max(x_max - x_min, 1.0)
+    cluster_ys = [float(np.mean([f.cy for f in c])) for c in clusters]
+    y_min, y_max = cluster_ys[0], cluster_ys[-1]
+    y_span = max(y_max - y_min, 1.0)
 
     assigned: set[int] = set()
-    for cluster, cx in zip(clusters, cluster_xs):
-        # Fractional rod index within [0, NUM_RODS-1]
-        frac = (cx - x_min) / x_span          # 0 → 1
+    for cluster, cy in zip(clusters, cluster_ys):
+        frac = (cy - y_min) / y_span          # 0 → 1
         raw  = frac * (NUM_RODS - 1)
 
         # Find nearest unoccupied rod
@@ -261,8 +263,9 @@ def draw_formation_overlay(frame: np.ndarray, rods: list[RodInfo]) -> np.ndarray
     """
     Draw:
       • A colour-coded team dot on every figure.
-      • A thin vertical rod-guide line + rod label above each active rod.
-      • A compact formation summary bar along the bottom of the frame.
+      • A thin HORIZONTAL rod-guide line + label to the left of each active rod.
+      • A compact formation summary bar down the RIGHT edge of the frame
+        (one horizontal slot per rod, stacked top → bottom).
     """
     fh, fw = frame.shape[:2]
 
@@ -271,22 +274,24 @@ def draw_formation_overlay(frame: np.ndarray, rods: list[RodInfo]) -> np.ndarray
         if not rod.figures:
             continue
 
-        team   = rod.assigned_team
-        color  = TEAM_BGR[team]
-        rod_cx = int(np.mean([f.cx for f in rod.figures]))
-        top_y  = int(min(f.xyxy[1] for f in rod.figures))
-        bot_y  = int(max(f.xyxy[3] for f in rod.figures))
+        team  = rod.assigned_team
+        color = TEAM_BGR[team]
 
-        # Thin vertical guide line
-        cv2.line(frame, (rod_cx, max(top_y - 18, 0)), (rod_cx, bot_y),
+        rod_cy  = int(np.mean([f.cy for f in rod.figures]))
+        left_x  = int(min(f.xyxy[0] for f in rod.figures))
+        right_x = int(max(f.xyxy[2] for f in rod.figures))
+
+        # Thin horizontal guide line spanning the rod's figures
+        cv2.line(frame, (max(left_x - 18, 0), rod_cy), (right_x, rod_cy),
                  color, 1, cv2.LINE_AA)
 
-        # Rod label + detection count
+        # Rod label to the left of the leftmost figure
+        label_x = max(left_x - 55, 2)
         cv2.putText(frame, rod.label,
-                    (rod_cx - 18, max(top_y - 20, 14)),
+                    (label_x, rod_cy - 4),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.42, color, 1, cv2.LINE_AA)
         cv2.putText(frame, f"{len(rod.figures)}/{rod.expected_count}",
-                    (rod_cx - 10, max(top_y - 7, 24)),
+                    (label_x, rod_cy + 10),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.35, (220, 220, 220), 1, cv2.LINE_AA)
 
         # Colour dot on each figure centroid
@@ -296,37 +301,37 @@ def draw_formation_overlay(frame: np.ndarray, rods: list[RodInfo]) -> np.ndarray
             cv2.circle(frame, (fcx, fcy), 5, dot, -1)
             cv2.circle(frame, (fcx, fcy), 5, (255, 255, 255), 1)
 
-    # ── Formation summary bar ─────────────────────────────────────────────────
-    bar_h  = 30
-    bar_y0 = fh - bar_h
-    slot_w = fw // NUM_RODS
+    # ── Formation summary bar (right edge, stacked vertically) ───────────────
+    bar_w  = 58
+    bar_x0 = fw - bar_w
+    slot_h = fh // NUM_RODS
 
     # Dark background strip
-    cv2.rectangle(frame, (0, bar_y0), (fw, fh), (18, 18, 18), -1)
+    cv2.rectangle(frame, (bar_x0, 0), (fw, fh), (18, 18, 18), -1)
 
     for rod in rods:
-        sx  = rod.rod_idx * slot_w
-        ex  = sx + slot_w
+        sy    = rod.rod_idx * slot_h
+        ey    = sy + slot_h
         team  = rod.assigned_team
         color = TEAM_BGR[team]
 
         # Faint tinted background per slot
-        sub = frame[bar_y0:fh, sx:ex]
+        sub  = frame[sy:ey, bar_x0:fw]
         tint = np.full_like(sub, color)
-        frame[bar_y0:fh, sx:ex] = cv2.addWeighted(sub, 0.75, tint, 0.25, 0)
+        frame[sy:ey, bar_x0:fw] = cv2.addWeighted(sub, 0.75, tint, 0.25, 0)
 
         # Slot divider
-        cv2.line(frame, (sx, bar_y0), (sx, fh), (60, 60, 60), 1)
+        cv2.line(frame, (bar_x0, sy), (fw, sy), (60, 60, 60), 1)
 
         # Label line 1: rod name
         cv2.putText(frame, rod.label,
-                    (sx + 3, bar_y0 + 12),
+                    (bar_x0 + 3, sy + 13),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.32, color, 1, cv2.LINE_AA)
 
         # Label line 2: detected / expected
         count_color = (100, 255, 100) if len(rod.figures) == rod.expected_count else (180, 180, 180)
         cv2.putText(frame, f"{len(rod.figures)}/{rod.expected_count}",
-                    (sx + 3, bar_y0 + 23),
+                    (bar_x0 + 3, sy + 25),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.32, count_color, 1, cv2.LINE_AA)
 
     return frame

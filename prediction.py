@@ -66,7 +66,7 @@ try:
 
         # ── 3. Team classification + formation assignment ─────────────────────
         figures       = build_figure_list(frame, results[0], angle_data)
-        rods          = assign_figures_to_rods(figures, frame_width=w)
+        rods          = assign_figures_to_rods(figures, frame_height=h)
         annotated     = draw_formation_overlay(annotated, rods)
 
         # ── 4. Dedicated ball tracker with Kalman filter ──────────────────────
