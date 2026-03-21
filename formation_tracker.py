@@ -33,15 +33,18 @@ from dataclasses import dataclass, field
 NUM_RODS = 8
 
 # (short_label, team, expected_figure_count)
+# Rod order from player's goal → opponent's goal.
+# Each team's rods interleave: player goes Goalie→Def→Mid→Atk,
+# opponent goes Atk→Mid→Def→Goalie (mirrored, facing the player).
 FORMATION: list[tuple[str, str, int]] = [
-    ("P-Goal", "player",   1),
-    ("P-Atk",  "player",   3),
-    ("O-Def",  "opponent", 3),
-    ("P-Mid",  "player",   4),
-    ("O-Mid",  "opponent", 4),
-    ("P-Def",  "player",   3),
-    ("O-Atk",  "opponent", 3),
-    ("O-Goal", "opponent", 1),
+    ("P-Goal", "player",   1),   # Rod 0 – player's goalie
+    ("O-Atk",  "opponent", 3),   # Rod 1 – opponent's attack  (in player's zone)
+    ("P-Def",  "player",   3),   # Rod 2 – player's defense
+    ("O-Mid",  "opponent", 4),   # Rod 3 – opponent's midfield
+    ("P-Mid",  "player",   4),   # Rod 4 – player's midfield
+    ("O-Def",  "opponent", 3),   # Rod 5 – opponent's defense
+    ("P-Atk",  "player",   3),   # Rod 6 – player's attack    (in opponent's zone)
+    ("O-Goal", "opponent", 1),   # Rod 7 – opponent's goalie
 ]
 
 # BGR display colours
@@ -53,18 +56,33 @@ TEAM_BGR: dict[str, tuple[int, int, int]] = {
 
 # ──────────────────────────────────────────────────────────────────────────────
 # HSV colour ranges  ← tune these to match your actual table colours
+#
+# Player  team: yellow figures + white goalie
+# Opponent team: red figures   + blue goalie
 # ──────────────────────────────────────────────────────────────────────────────
 
-# Yellow figures  (H 15-45, decent saturation, decent value)
-YELLOW_LO = np.array([15,  70,  70], dtype=np.uint8)
-YELLOW_HI = np.array([45, 255, 255], dtype=np.uint8)
+# Yellow figures  (H 15–40)
+YELLOW_LO = np.array([15,  80,  80], dtype=np.uint8)
+YELLOW_HI = np.array([40, 255, 255], dtype=np.uint8)
 
-# Blue figures  (H 90-135)
-BLUE_LO = np.array([90,  60,  40], dtype=np.uint8)
+# White figures (player goalie) – very low saturation, high brightness
+WHITE_LO = np.array([  0,   0, 180], dtype=np.uint8)
+WHITE_HI = np.array([179,  45, 255], dtype=np.uint8)
+
+# Red figures (H wraps around 0/179 in OpenCV HSV)
+RED_LO1 = np.array([  0, 100,  60], dtype=np.uint8)
+RED_HI1 = np.array([ 10, 255, 255], dtype=np.uint8)
+RED_LO2 = np.array([160, 100,  60], dtype=np.uint8)
+RED_HI2 = np.array([179, 255, 255], dtype=np.uint8)
+
+# Blue figures (opponent goalie)  (H 90–135)
+BLUE_LO = np.array([ 90,  60,  40], dtype=np.uint8)
 BLUE_HI = np.array([135, 255, 255], dtype=np.uint8)
 
-# Fraction of ROI pixels that must match a colour to be considered conclusive
-MIN_COLOR_RATIO = 0.06
+# Fraction of ROI pixels that must match a team's colour(s) to be conclusive,
+# AND the winning team must score at least COLOR_DOMINANCE × the other team.
+MIN_COLOR_RATIO = 0.08
+COLOR_DOMINANCE = 2.0
 
 
 # ──────────────────────────────────────────────────────────────────────────────
@@ -107,6 +125,36 @@ class RodInfo:
         # Tie or all-unknown → trust formation position
         return self.expected_team
 
+    @property
+    def rod_angle(self) -> float | None:
+        """
+        Consensus kick angle (degrees) for this rod.
+
+        All figures on a physical rod rotate together, so we take the median
+        of all detected figure angles.  Returns None when no figure on this
+        rod has an angle estimate.
+        """
+        angles = [f.angle for f in self.figures if f.angle is not None]
+        if not angles:
+            return None
+        return float(np.median(angles))
+
+
+def unify_rod_angles(rods: list["RodInfo"]) -> None:
+    """
+    Replace each figure's individual angle with the rod-level consensus angle
+    (median of all detected angles on that rod).
+
+    Call this after assign_figures_to_rods() so that every figure on the same
+    physical rod reports the same rotation in the obs vector and overlays.
+    Figures on rods with no angle data keep angle=None.
+    """
+    for rod in rods:
+        consensus = rod.rod_angle
+        if consensus is not None:
+            for f in rod.figures:
+                f.angle = consensus
+
 
 # ──────────────────────────────────────────────────────────────────────────────
 # Colour classifier
@@ -114,8 +162,10 @@ class RodInfo:
 
 def classify_figure_color(frame: np.ndarray, xyxy) -> str:
     """
-    Classify a figure bounding box as 'player' (yellow), 'opponent' (blue),
-    or 'unknown' using HSV masking.
+    Classify a figure bounding box as 'player' or 'opponent' using HSV masking.
+
+    Player  team: yellow figures OR white goalie.
+    Opponent team: red figures   OR blue goalie.
     """
     x1, y1, x2, y2 = int(xyxy[0]), int(xyxy[1]), int(xyxy[2]), int(xyxy[3])
     fh, fw = frame.shape[:2]
@@ -127,17 +177,27 @@ def classify_figure_color(frame: np.ndarray, xyxy) -> str:
         return "unknown"
 
     total = roi.shape[0] * roi.shape[1]
-    hsv = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
+    hsv   = cv2.cvtColor(roi, cv2.COLOR_BGR2HSV)
 
-    y_px = cv2.countNonZero(cv2.inRange(hsv, YELLOW_LO, YELLOW_HI))
-    b_px = cv2.countNonZero(cv2.inRange(hsv, BLUE_LO,   BLUE_HI))
+    # Player: yellow or white
+    player_px = (
+        cv2.countNonZero(cv2.inRange(hsv, YELLOW_LO, YELLOW_HI))
+        + cv2.countNonZero(cv2.inRange(hsv, WHITE_LO,  WHITE_HI))
+    )
 
-    y_ratio = y_px / total
-    b_ratio = b_px / total
+    # Opponent: red (wraps around hue) or blue
+    opponent_px = (
+        cv2.countNonZero(cv2.inRange(hsv, RED_LO1, RED_HI1))
+        + cv2.countNonZero(cv2.inRange(hsv, RED_LO2, RED_HI2))
+        + cv2.countNonZero(cv2.inRange(hsv, BLUE_LO,  BLUE_HI))
+    )
 
-    if y_ratio >= MIN_COLOR_RATIO and y_ratio > b_ratio:
+    p_ratio = player_px   / total
+    o_ratio = opponent_px / total
+
+    if p_ratio >= MIN_COLOR_RATIO and p_ratio > o_ratio * COLOR_DOMINANCE:
         return "player"
-    if b_ratio >= MIN_COLOR_RATIO and b_ratio > y_ratio:
+    if o_ratio >= MIN_COLOR_RATIO and o_ratio > p_ratio * COLOR_DOMINANCE:
         return "opponent"
     return "unknown"
 
@@ -187,12 +247,16 @@ def build_figure_list(
 def assign_figures_to_rods(
     figures: list[FigureInfo],
     frame_height: int,
+    rod_ys: list[int] | None = None,
 ) -> list[RodInfo]:
     """
-    1. Sort figures by y-coordinate (top → bottom = rod 0 → rod 7).
-    2. Split into clusters using adaptive gap detection.
-    3. Map each cluster to the nearest unoccupied formation rod based on
-       its relative y-position within the detected figure span.
+    Assign figures to formation rods.
+
+    If *rod_ys* is provided (from rod_detector.detect_rod_ys) and contains
+    at least 2 entries, each figure is snapped to its nearest detected rod Y
+    and that rod is mapped to the closest unoccupied formation slot.
+
+    Otherwise falls back to adaptive Y-gap clustering on the figure centroids.
 
     Returns exactly NUM_RODS RodInfo objects in formation order.
     Empty rods (no figures detected) keep their formation metadata.
@@ -210,13 +274,57 @@ def assign_figures_to_rods(
     if not figures:
         return rods
 
-    # ── Step 1: sort by y ────────────────────────────────────────────────────
+    # ── Path A: exact formation split ────────────────────────────────────────
+    # When the total number of detected figures exactly matches the expected
+    # formation count we can skip all clustering: sort by Y and slice into
+    # groups using the known per-rod counts.  This is the most accurate path.
+    total_expected = sum(f[2] for f in FORMATION)
+    if len(figures) == total_expected:
+        sorted_figs = sorted(figures, key=lambda f: f.cy)
+        idx = 0
+        for rod in rods:
+            rod.figures = sorted_figs[idx : idx + rod.expected_count]
+            idx += rod.expected_count
+        return rods
+
+    # ── Path C: rod_ys provided by the rod detector ───────────────────────────
+    # Only trust rod_ys when we found the majority of rods; otherwise the
+    # snap-to-nearest logic causes figures from adjacent rods to pile up on
+    # whichever detected rod is closest, making the formation readout worse
+    # than the pure figure-clustering fallback.
+    if rod_ys and len(rod_ys) >= max(NUM_RODS - 2, 4):
+        sorted_ys = sorted(rod_ys)
+        y_min, y_max = sorted_ys[0], sorted_ys[-1]
+        y_span = max(y_max - y_min, 1.0)
+
+        # Map each detected rod_y to the nearest unoccupied formation slot
+        ry_to_slot: dict[int, int] = {}
+        assigned_slots: set[int] = set()
+        for ry in sorted_ys:
+            frac = (ry - y_min) / y_span
+            raw  = frac * (NUM_RODS - 1)
+            for slot in sorted(range(NUM_RODS), key=lambda s: abs(s - raw)):
+                if slot not in assigned_slots:
+                    ry_to_slot[ry] = slot
+                    assigned_slots.add(slot)
+                    break
+
+        # Assign each figure to its nearest detected rod
+        for fig in figures:
+            nearest_ry = min(sorted_ys, key=lambda ry: abs(fig.cy - ry))
+            slot = ry_to_slot.get(nearest_ry)
+            if slot is not None:
+                rods[slot].figures.append(fig)
+
+        return rods
+
+    # ── Path D: fallback — cluster figure centroids by Y ─────────────────────
     sorted_figs = sorted(figures, key=lambda f: f.cy)
 
-    # ── Step 2: gap-based clustering ─────────────────────────────────────────
     y_range = sorted_figs[-1].cy - sorted_figs[0].cy
-    # Aim for ~NUM_RODS clusters; require gap ≥ 3 % of frame height minimum
-    gap_threshold = max(frame_height * 0.03, y_range / (NUM_RODS * 1.5))
+    # Divide by NUM_RODS*3 (was 1.5) so adjacent rods with similar Y values
+    # are not merged into one cluster.
+    gap_threshold = max(frame_height * 0.015, y_range / (NUM_RODS * 3))
 
     clusters: list[list[FigureInfo]] = []
     cur: list[FigureInfo] = [sorted_figs[0]]
@@ -228,7 +336,6 @@ def assign_figures_to_rods(
             cur.append(fig)
     clusters.append(cur)
 
-    # ── Step 3: map clusters → formation rods ────────────────────────────────
     if len(clusters) == 1:
         cy = float(np.mean([f.cy for f in clusters[0]]))
         rel = cy / max(frame_height, 1)
@@ -242,10 +349,8 @@ def assign_figures_to_rods(
 
     assigned: set[int] = set()
     for cluster, cy in zip(clusters, cluster_ys):
-        frac = (cy - y_min) / y_span          # 0 → 1
+        frac = (cy - y_min) / y_span
         raw  = frac * (NUM_RODS - 1)
-
-        # Find nearest unoccupied rod
         for rod_idx in sorted(range(NUM_RODS), key=lambda r: abs(r - raw)):
             if rod_idx not in assigned:
                 rods[rod_idx].figures = cluster
@@ -256,8 +361,51 @@ def assign_figures_to_rods(
 
 
 # ──────────────────────────────────────────────────────────────────────────────
-# Drawing
+# Drawing helpers
 # ──────────────────────────────────────────────────────────────────────────────
+
+def compute_rod_slope(rods: list[RodInfo]) -> tuple[float, float]:
+    """
+    Compute the single global rod slope (dy/dx) and tilt angle in degrees.
+
+    Pools within-rod (dx, dy) deviations from every rod with ≥ 2 figures and
+    solves a least-squares slope – rods with more figures carry more weight.
+
+    Returns
+    -------
+    slope : float   dy/dx  (positive = lines tilt down to the right)
+    angle : float   degrees from horizontal  (arctan of slope)
+    """
+    all_dx: list[float] = []
+    all_dy: list[float] = []
+    for rod in rods:
+        if len(rod.figures) < 2:
+            continue
+        cx_mean = float(np.mean([f.cx for f in rod.figures]))
+        cy_mean = float(np.mean([f.cy for f in rod.figures]))
+        for f in rod.figures:
+            all_dx.append(f.cx - cx_mean)
+            all_dy.append(f.cy - cy_mean)
+
+    if len(all_dx) >= 4:
+        adx = np.array(all_dx, dtype=np.float64)
+        ady = np.array(all_dy, dtype=np.float64)
+        denom = float(np.dot(adx, adx))
+        slope = float(np.dot(adx, ady) / denom) if denom > 1e-6 else 0.0
+    else:
+        # Fallback: median of individual per-rod slopes
+        slopes: list[float] = []
+        for rod in rods:
+            if len(rod.figures) >= 2:
+                xs = np.array([f.cx for f in rod.figures], dtype=np.float32)
+                ys = np.array([f.cy for f in rod.figures], dtype=np.float32)
+                if xs.max() - xs.min() > 5:
+                    slopes.append(float(np.polyfit(xs, ys, 1)[0]))
+        slope = float(np.median(slopes)) if slopes else 0.0
+
+    angle = float(np.degrees(np.arctan(slope)))
+    return slope, angle
+
 
 def draw_formation_overlay(frame: np.ndarray, rods: list[RodInfo]) -> np.ndarray:
     """
@@ -268,6 +416,7 @@ def draw_formation_overlay(frame: np.ndarray, rods: list[RodInfo]) -> np.ndarray
         (one horizontal slot per rod, stacked top → bottom).
     """
     fh, fw = frame.shape[:2]
+    global_slope, _ = compute_rod_slope(rods)
 
     # ── Per-rod annotations ───────────────────────────────────────────────────
     for rod in rods:
@@ -277,21 +426,27 @@ def draw_formation_overlay(frame: np.ndarray, rods: list[RodInfo]) -> np.ndarray
         team  = rod.assigned_team
         color = TEAM_BGR[team]
 
-        rod_cy  = int(np.mean([f.cy for f in rod.figures]))
+        # Centre of the rod (mean of figure centroids)
+        cx_mean = float(np.mean([f.cx for f in rod.figures]))
+        cy_mean = float(np.mean([f.cy for f in rod.figures]))
         left_x  = int(min(f.xyxy[0] for f in rod.figures))
         right_x = int(max(f.xyxy[2] for f in rod.figures))
 
-        # Thin horizontal guide line spanning the rod's figures
-        cv2.line(frame, (max(left_x - 18, 0), rod_cy), (right_x, rod_cy),
-                 color, 1, cv2.LINE_AA)
+        # Guide line following the actual rod tilt (y = cy_mean + slope*(x - cx_mean))
+        x0 = max(left_x - 18, 0)
+        x1 = right_x
+        y0 = int(round(cy_mean + global_slope * (x0 - cx_mean)))
+        y1 = int(round(cy_mean + global_slope * (x1 - cx_mean)))
+        cv2.line(frame, (x0, y0), (x1, y1), color, 1, cv2.LINE_AA)
 
         # Rod label to the left of the leftmost figure
-        label_x = max(left_x - 55, 2)
+        label_x  = max(left_x - 55, 2)
+        label_cy = int(round(cy_mean + global_slope * (label_x - cx_mean)))
         cv2.putText(frame, rod.label,
-                    (label_x, rod_cy - 4),
+                    (label_x, label_cy - 4),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.42, color, 1, cv2.LINE_AA)
         cv2.putText(frame, f"{len(rod.figures)}/{rod.expected_count}",
-                    (label_x, rod_cy + 10),
+                    (label_x, label_cy + 10),
                     cv2.FONT_HERSHEY_SIMPLEX, 0.35, (220, 220, 220), 1, cv2.LINE_AA)
 
         # Colour dot on each figure centroid
