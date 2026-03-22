@@ -15,6 +15,9 @@ Measurement   : [cx, cy]
 import cv2
 import numpy as np
 from ultralytics import YOLO
+import json
+import asyncio
+import websockets
 
 
 class KalmanBallTracker:
@@ -40,6 +43,33 @@ class KalmanBallTracker:
         Kalman measurement-noise magnitude – increase to trust the filter more
         than raw detections (useful for very noisy / bouncing detections).
     """
+
+    # WebSocket configuration
+    WS_URL = "ws://localhost:8080"
+    ws = None
+    sequence_num = 0
+
+    # Calibration values
+    TABLE_X_MIN = 10.1
+    TABLE_X_MAX = 627.0
+    TABLE_Y_MIN = 13.7
+    TABLE_Y_MAX = 401.6
+
+    @staticmethod
+    async def send_ball_position(x, y, seq):
+        try:
+            if KalmanBallTracker.ws is None:
+                KalmanBallTracker.ws = await websockets.connect(KalmanBallTracker.WS_URL)
+
+            message = json.dumps({
+                "type": "ball_position",
+                "x": float(x),
+                "y": float(y),
+                "sequenceNum": seq
+            })
+            await KalmanBallTracker.ws.send(message)
+        except Exception as e:
+            print(f"WebSocket error: {e}")
 
     def __init__(
         self,
@@ -187,6 +217,15 @@ class KalmanBallTracker:
         self.trail.append((px, py))
         if len(self.trail) > self.trail_length:
             self.trail.pop(0)
+
+        # WebSocket sending commented out - handled in prediction.py instead
+        # if detection is not None:
+        #     cx, cy, w, h = detection
+        #     # Map camera coordinates to table coordinates (X is flipped)
+        #     mapped_x = 640 - ((cx - self.TABLE_X_MIN) / (self.TABLE_X_MAX - self.TABLE_X_MIN)) * 640
+        #     mapped_y = ((cy - self.TABLE_Y_MIN) / (self.TABLE_Y_MAX - self.TABLE_Y_MIN)) * 480
+        #     asyncio.run(self.send_ball_position(mapped_x, mapped_y, KalmanBallTracker.sequence_num))
+        #     KalmanBallTracker.sequence_num += 1
 
         return (px, py), detection, coasting, yolo_results
 

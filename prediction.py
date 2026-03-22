@@ -1,6 +1,9 @@
 import cv2
 from ultralytics import YOLO
 import time
+import json
+import asyncio
+import websockets
 
 from ball_tracker      import KalmanBallTracker, draw_ball_overlay
 from figure_angle      import estimate_angles_for_result, draw_figure_angles
@@ -41,6 +44,36 @@ ball_tracker = KalmanBallTracker(
     conf=0.25,
     max_coasted_frames=12,
 )
+
+# ─────────────────────────────────────────────────────────────────────────────
+# WebSocket setup
+# ─────────────────────────────────────────────────────────────────────────────
+
+WS_URL = "ws://localhost:8080"
+ws = None
+sequence_num = 0
+
+async def send_ball_position(x, y, seq):
+    global ws
+    try:
+        if ws is None:
+            ws = await websockets.connect(WS_URL)
+
+        message = json.dumps({
+            "type": "ball_position",
+            "x": float(x),
+            "y": float(y),
+            "sequenceNum": seq
+        })
+        await ws.send(message)
+    except Exception as e:
+        print(f"WebSocket error: {e}")
+
+# Calibration values
+TABLE_X_MIN = 10.1
+TABLE_X_MAX = 627.0
+TABLE_Y_MIN = 13.7
+TABLE_Y_MAX = 401.6
 
 # ─────────────────────────────────────────────────────────────────────────────
 # Camera
@@ -112,6 +145,17 @@ try:
             trail=ball_tracker.trail,
             speed=ball_tracker.speed,
         )
+
+        # Send ball position via WebSocket
+        if predicted_pos is not None:
+            x, y = predicted_pos
+
+            if (TABLE_X_MIN < x < TABLE_X_MAX) and (TABLE_Y_MIN < y < TABLE_Y_MAX):
+                # Map camera coordinates to table coordinates
+                mapped_x = 640 - ((x - TABLE_X_MIN) / (TABLE_X_MAX - TABLE_X_MIN)) * 640
+                mapped_y = ((y - TABLE_Y_MIN) / (TABLE_Y_MAX - TABLE_Y_MIN)) * 480
+                asyncio.run(send_ball_position(mapped_x, mapped_y, sequence_num))
+                sequence_num += 1
 
         # ── 6. Build RL observation + run policy ──────────────────────────────
         obs = obs_builder.update(ball_tracker, rods, H)
