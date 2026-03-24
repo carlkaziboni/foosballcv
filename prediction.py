@@ -1,4 +1,5 @@
 import cv2
+import torch
 from ultralytics import YOLO
 import time
 import json
@@ -20,6 +21,13 @@ from table_geometry    import (build_homography, project_all_positions,
                                get_formation_data)
 
 # ─────────────────────────────────────────────────────────────────────────────
+# Device
+# ─────────────────────────────────────────────────────────────────────────────
+
+device = "mps" if torch.backends.mps.is_available() else "cpu"
+print(f"Using device: {device}")
+
+# ─────────────────────────────────────────────────────────────────────────────
 # Models
 # ─────────────────────────────────────────────────────────────────────────────
 
@@ -37,12 +45,16 @@ if RL_MODEL_PATH is not None:
     except Exception as e:
         print(f"[WARN] Could not load RL model: {e}")
 
-# Dedicated ball tracker with Kalman filter (ball-class-only inference)
+# Dedicated ball tracker with Kalman filter
+# NOTE: we call update_from_detection() in the loop to reuse the main model's
+# detections — no second YOLO inference needed.
 ball_tracker = KalmanBallTracker(
     model_path="runs/detect/train3/weights/best.pt",
     ball_class_id=0,
     conf=0.25,
-    max_coasted_frames=12,
+    max_coasted_frames=20,   # coast longer through fast shots / brief occlusions
+    process_noise=5e-2,      # higher → filter adapts faster to sharp accelerations
+    device=device,
 )
 
 # ─────────────────────────────────────────────────────────────────────────────
@@ -52,6 +64,8 @@ ball_tracker = KalmanBallTracker(
 WS_URL = "ws://localhost:8080"
 ws = None
 sequence_num = 0
+# Reuse a single event loop so asyncio.run() overhead is not paid every frame
+_ws_loop = asyncio.new_event_loop()
 
 async def send_ball_position(x, y, seq):
     global ws
@@ -68,6 +82,7 @@ async def send_ball_position(x, y, seq):
         await ws.send(message)
     except Exception as e:
         print(f"WebSocket error: {e}")
+        ws = None  # force reconnect next time
 
 # Calibration values
 TABLE_X_MIN = 10.1
@@ -80,9 +95,27 @@ TABLE_Y_MAX = 401.6
 # ─────────────────────────────────────────────────────────────────────────────
 
 cap = cv2.VideoCapture(0)
-cap.set(cv2.CAP_PROP_FRAME_WIDTH,  640)
-cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
-cap.set(cv2.CAP_PROP_FPS, 30)
+# 4:3 capture gives more height → more width after 90° rotation → full table in view.
+# Try in order: 1600×1200, 1280×960, 1024×768. Camera uses nearest supported mode.
+for _w, _h in [(1600, 1200), (1280, 960), (1024, 768)]:
+    cap.set(cv2.CAP_PROP_FRAME_WIDTH,  _w)
+    cap.set(cv2.CAP_PROP_FRAME_HEIGHT, _h)
+    if (int(cap.get(cv2.CAP_PROP_FRAME_WIDTH)),
+        int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))) == (_w, _h):
+        break
+cap.set(cv2.CAP_PROP_FPS,   30)
+cap.set(cv2.CAP_PROP_ZOOM, 100)   # minimum zoom (ignored if unsupported)
+
+# Rotation to correct for camera orientation.
+FRAME_ROTATE = cv2.ROTATE_90_CLOCKWISE
+
+# After 90° rotation: new_w = captured_h, new_h = captured_w.
+# Scale so width = PROC_W; height preserves aspect ratio.
+PROC_W = 960
+_cap_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+_cap_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+PROC_H = int(PROC_W * _cap_w / _cap_h)   # e.g. 960 × 1280/960 = 1280
+print(f"Capture: {_cap_w}×{_cap_h}  →  rotated & resized to: {PROC_W}×{PROC_H}")
 
 if not cap.isOpened():
     print("Error: Cannot open webcam.")
@@ -104,11 +137,13 @@ try:
             print("Error: Failed to capture frame")
             break
 
+        frame = cv2.rotate(frame, FRAME_ROTATE)
         frame = cv2.flip(frame, 1)
+        frame = cv2.resize(frame, (PROC_W, PROC_H))
         h, w  = frame.shape[:2]
 
         # ── 1. Main YOLO detection (ball + figures) ───────────────────────────
-        results       = model(frame, conf=0.3, verbose=False)
+        results       = model(frame, conf=0.25, verbose=False, device=device)
         annotated     = results[0].plot()
 
         # ── 2. Rod detection (chrome/silver colour mask) ───────────────────────
@@ -136,7 +171,18 @@ try:
         annotated     = draw_formation_overlay(annotated, rods)
 
         # ── 5. Dedicated ball tracker with Kalman filter ──────────────────────
-        predicted_pos, detected_box, coasting, _ = ball_tracker.update(frame)
+        # Extract ball detection from main results (avoids a second YOLO pass)
+        _boxes = results[0].boxes
+        _ball_mask = _boxes.cls == 0
+        if _ball_mask.any():
+            _b = _boxes[_ball_mask]
+            _i = int(_b.conf.argmax())
+            _x1, _y1, _x2, _y2 = _b.xyxy[_i].cpu().numpy()
+            _ball_det = ((_x1 + _x2) / 2, (_y1 + _y2) / 2, _x2 - _x1, _y2 - _y1)
+        else:
+            _ball_det = None
+
+        predicted_pos, detected_box, coasting = ball_tracker.update_from_detection(_ball_det)
         annotated = draw_ball_overlay(
             annotated,
             predicted_pos,
@@ -154,7 +200,7 @@ try:
                 # Map camera coordinates to table coordinates
                 mapped_x = 640 - ((x - TABLE_X_MIN) / (TABLE_X_MAX - TABLE_X_MIN)) * 640
                 mapped_y = ((y - TABLE_Y_MIN) / (TABLE_Y_MAX - TABLE_Y_MIN)) * 480
-                asyncio.run(send_ball_position(mapped_x, mapped_y, sequence_num))
+                _ws_loop.run_until_complete(send_ball_position(mapped_x, mapped_y, sequence_num))
                 sequence_num += 1
 
         # ── 6. Build RL observation + run policy ──────────────────────────────

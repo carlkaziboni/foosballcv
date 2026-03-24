@@ -79,9 +79,11 @@ class KalmanBallTracker:
         max_coasted_frames: int = 12,
         process_noise: float = 1e-2,
         measurement_noise: float = 5e-2,
+        device: str = "cpu",
     ):
         # --- Dedicated ball-only YOLO model ---
         self.model = YOLO(model_path)
+        self.device = device
         self.ball_class_id = ball_class_id
         self.conf = conf
         self.max_coasted_frames = max_coasted_frames
@@ -136,6 +138,7 @@ class KalmanBallTracker:
             conf=self.conf,
             classes=[self.ball_class_id],
             verbose=False,
+            device=self.device,
         )
         boxes = results[0].boxes
 
@@ -167,34 +170,19 @@ class KalmanBallTracker:
         self.frames_since_detection = 0
         self.trail.clear()
 
-    def update(self, frame: np.ndarray):
+    def _kalman_step(self, detection):
         """
-        Run one tracker step on *frame*.
+        Core Kalman predict+correct step shared by both update methods.
 
-        Returns
-        -------
-        predicted_pos : (int, int) | None
-            Kalman-smoothed (cx, cy) in pixel coordinates.
-            None if the ball has never been seen or has been lost.
-        detected_box  : (float, float, float, float) | None
-            Raw YOLO detection (cx, cy, w, h) this frame, or None.
-        coasting      : bool
-            True when we are predicting without a fresh YOLO detection.
-        yolo_results  :
-            Raw Ultralytics results object (useful for drawing other classes).
+        Returns (predicted_pos, detected_box, coasting) or (None, None, False).
         """
-        detection, yolo_results = self._detect_ball(frame)
-
-        # --- Kalman predict ---
         predicted = self.kf.predict()
 
         if detection is not None:
             cx, cy, *_ = detection
             meas = np.array([[np.float32(cx)], [np.float32(cy)]])
-
             if not self._initialized:
                 self._init_state(cx, cy)
-
             self.kf.correct(meas)
             self.frames_since_detection = 0
             coasting = False
@@ -202,32 +190,51 @@ class KalmanBallTracker:
             self.frames_since_detection += 1
             coasting = True
 
-        # --- Lost-ball guard ---
         if not self._initialized:
-            return None, None, False, yolo_results
+            return None, None, False
 
         if self.frames_since_detection > self.max_coasted_frames:
             self.reset()
-            return None, None, False, yolo_results
+            return None, None, False
 
         px = int(round(float(predicted[0])))
         py = int(round(float(predicted[1])))
-
-        # Update trail
         self.trail.append((px, py))
         if len(self.trail) > self.trail_length:
             self.trail.pop(0)
 
-        # WebSocket sending commented out - handled in prediction.py instead
-        # if detection is not None:
-        #     cx, cy, w, h = detection
-        #     # Map camera coordinates to table coordinates (X is flipped)
-        #     mapped_x = 640 - ((cx - self.TABLE_X_MIN) / (self.TABLE_X_MAX - self.TABLE_X_MIN)) * 640
-        #     mapped_y = ((cy - self.TABLE_Y_MIN) / (self.TABLE_Y_MAX - self.TABLE_Y_MIN)) * 480
-        #     asyncio.run(self.send_ball_position(mapped_x, mapped_y, KalmanBallTracker.sequence_num))
-        #     KalmanBallTracker.sequence_num += 1
+        return (px, py), detection, coasting
 
-        return (px, py), detection, coasting, yolo_results
+    def update_from_detection(self, detection):
+        """
+        Run one tracker step using a pre-computed detection — no YOLO inference.
+        Use this when the caller already ran a YOLO pass and extracted the ball box.
+
+        Parameters
+        ----------
+        detection : (cx, cy, w, h) | None
+
+        Returns
+        -------
+        predicted_pos, detected_box, coasting  (same as update, minus yolo_results)
+        """
+        return self._kalman_step(detection)
+
+    def update(self, frame: np.ndarray):
+        """
+        Run one tracker step on *frame* (runs its own YOLO inference).
+        Prefer update_from_detection() when the main pipeline already ran YOLO.
+
+        Returns
+        -------
+        predicted_pos : (int, int) | None
+        detected_box  : (float, float, float, float) | None
+        coasting      : bool
+        yolo_results  : raw Ultralytics results object
+        """
+        detection, yolo_results = self._detect_ball(frame)
+        predicted_pos, detected_box, coasting = self._kalman_step(detection)
+        return predicted_pos, detected_box, coasting, yolo_results
 
     @property
     def velocity(self) -> tuple[float, float] | None:
